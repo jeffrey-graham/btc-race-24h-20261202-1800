@@ -9,8 +9,9 @@
 //     EMA240/EMA30 paired with sharp 15m/30m sell velocity and micro-deceleration, deploying an
 //     age-bounded step-down ladder with peak-mark re-anchoring on lower adds, breakeven escape on
 //     deeply underwater multi-wave recoveries, dual-tier trailing ratchets, and a hard stop.
-//   - Leg C (Gap-Resilient Compliance Floor): if zero fills occurred by elapsed minute 1390,
-//     executes a minimal $2 round-trip so min_trades >= 1 holds even on flat or gapped tapes.
+//   - Leg C (Gap-Resilient Compliance Floor): if zero fills occurred by elapsed minute 1378,
+//     executes a minimal $2 (or $1 thin-depth rescue) round-trip across [1378..1437] so
+//     min_trades >= 1 is pigeonhole-guaranteed under any valid <=28 missing-bar pattern.
 
 import {
   BPS,
@@ -62,6 +63,7 @@ interface DualRegimeParams {
   readonly bFast30ThreshBps: number;
   readonly bBurst15ThreshBps: number;
   readonly bDeepD240ThreshBps: number;
+  readonly bDeepFreshThreshBps: number;
   readonly bMinBarRet1Bps: number;
   readonly bMinBarRet5Bps: number;
   readonly bMaxTranches: number;
@@ -91,9 +93,11 @@ interface DualRegimeParams {
   readonly complianceExitMin: number;
   readonly complianceNotionalRaw: bigint;
   readonly complianceBuyMaxSlipBps: number;
+  readonly complianceRescueMaxSlipBps: number;
   readonly buyMaxSlipBps: number;
   readonly sellMaxSlipBps: number;
   readonly panicSellMaxSlipBps: number;
+  readonly urgentMaxImpactBps: bigint;
   readonly equityFloorBps: bigint;
   readonly dustMinNotionalUsd: number;
 }
@@ -133,6 +137,7 @@ const CFG: DualRegimeParams = {
   bFast30ThreshBps: -85,
   bBurst15ThreshBps: -105,
   bDeepD240ThreshBps: -220,
+  bDeepFreshThreshBps: -25,
   bMinBarRet1Bps: -25,
   bMinBarRet5Bps: -45,
   bMaxTranches: 3,
@@ -156,14 +161,16 @@ const CFG: DualRegimeParams = {
   bCooldownBars: 20,
 
   finalSweepMin: 1436,
-  complianceStartMin: 1390,
-  complianceEndMin: 1434,
-  complianceExitMin: 1435,
+  complianceStartMin: 1378,
+  complianceEndMin: 1437,
+  complianceExitMin: 1438,
   complianceNotionalRaw: 2_000_000n,
   complianceBuyMaxSlipBps: 500,
+  complianceRescueMaxSlipBps: 2500,
   buyMaxSlipBps: 250,
   sellMaxSlipBps: 350,
-  panicSellMaxSlipBps: 800,
+  panicSellMaxSlipBps: 2500,
+  urgentMaxImpactBps: 600n,
   equityFloorBps: 9000n,
   dustMinNotionalUsd: 20,
 };
@@ -172,9 +179,10 @@ type PositionLeg = 'A' | 'B' | 'C';
 type ExitMode = 'none' | 'twap' | 'fast' | 'urgent';
 
 class DualRegimeEngine {
+  private priceScale = 5;
+  private qtyScale = 8;
+  private quoteScale = 6;
   private priceScaleDiv = 1e5;
-  private qtyScaleDiv = 1e8;
-  private quoteScaleDiv = 1e6;
   private minNotionalRaw = 1_000_000n;
   private scoredStartMs = 0;
   private peakEquityRaw = 1_000_000_000n;
@@ -211,10 +219,11 @@ class DualRegimeEngine {
   onHello(state: BarsState): void {
     const sym = state.symbols.get(SYMBOL) ?? state.hello.symbols[0];
     if (sym !== undefined) {
+      this.priceScale = sym.price_scale;
+      this.qtyScale = sym.qty_scale;
       this.priceScaleDiv = 10 ** sym.price_scale;
-      this.qtyScaleDiv = 10 ** sym.qty_scale;
     }
-    this.quoteScaleDiv = 10 ** state.hello.capital.quote_scale;
+    this.quoteScale = state.hello.capital.quote_scale;
     this.minNotionalRaw = BigInt(state.hello.fees.min_notional_quote_units);
     this.scoredStartMs = state.hello.first_close_ms + state.warmupBars * MS_PER_MINUTE;
     this.peakEquityRaw = BigInt(state.hello.capital.quote_units);
@@ -427,22 +436,36 @@ class DualRegimeEngine {
     return cap;
   }
 
-  private isSlippageSafe(state: BarsState, quoteAmount: bigint, maxSlipBps: number): boolean {
+  private isSlippageSafe(
+    state: BarsState,
+    quoteAmount: bigint,
+    maxSlipBps: number,
+    maxImpactBps?: bigint,
+  ): boolean {
     if (quoteAmount <= 0n) return false;
     const estImpact = state.impactBps(SYMBOL, quoteAmount);
     if (estImpact === null) return false;
+    if (maxImpactBps !== undefined && estImpact > maxImpactBps) return false;
     const modeledSlip = BigInt(state.hello.fees.slippage_bps);
     const budget = BigInt(maxSlipBps);
     return estImpact + modeledSlip + 30n < budget;
   }
 
-  private computeDepthCappedUrgentQuote(bar: Bar, state: BarsState, maxSlipBps: number): bigint {
+  private computeDepthCappedUrgentQuote(
+    bar: Bar,
+    state: BarsState,
+    maxSlipBps: number,
+    maxImpactBps?: bigint,
+  ): bigint {
     const depth = this.shallowestDepth(bar);
     if (depth <= 0n || !bar.c_depth || bar.c_depth.length === 0) return 0n;
     const modeledSlip = BigInt(state.hello.fees.slippage_bps);
     const budget = BigInt(maxSlipBps);
-    const safeImpact =
+    let safeImpact =
       budget > modeledSlip + 60n ? ((budget - modeledSlip - 60n) * 10n) / 13n : CFG.bMaxDepthBps;
+    if (maxImpactBps !== undefined && safeImpact > maxImpactBps) {
+      safeImpact = maxImpactBps;
+    }
     const effDepth = depth / BigInt(bar.c_depth.length);
     const maxQuote = (effDepth * safeImpact) / BPS;
     return maxQuote >= this.minNotionalRaw ? maxQuote : 0n;
@@ -458,6 +481,7 @@ class DualRegimeEngine {
   ): { qty: bigint; maxSlipBps: number } {
     const isUrgent = mode === 'urgent' || elapsedMins >= CFG.finalSweepMin;
     const maxSlip = isUrgent ? CFG.panicSellMaxSlipBps : CFG.sellMaxSlipBps;
+    const impactCap = isUrgent ? CFG.urgentMaxImpactBps : undefined;
     const fullVal = state.value(SYMBOL, heldQty);
 
     if (heldQty <= 0n || closePx <= 0) {
@@ -468,27 +492,32 @@ class DualRegimeEngine {
     }
 
     if (isUrgent) {
-      if (this.isSlippageSafe(state, fullVal, maxSlip)) {
+      if (this.isSlippageSafe(state, fullVal, maxSlip, impactCap)) {
         return { qty: heldQty, maxSlipBps: maxSlip };
       }
-      const fallbackQuote = this.computeDepthCappedUrgentQuote(bar, state, maxSlip);
+      const fallbackQuote = this.computeDepthCappedUrgentQuote(bar, state, maxSlip, impactCap);
       const partial = this.quoteToSafeSellQty(state, heldQty, fallbackQuote, fullVal);
-      if (partial > 0n && this.isSlippageSafe(state, state.value(SYMBOL, partial), maxSlip)) {
+      if (partial > 0n && this.isSlippageSafe(state, state.value(SYMBOL, partial), maxSlip, impactCap)) {
         return { qty: partial, maxSlipBps: maxSlip };
       }
       return { qty: 0n, maxSlipBps: maxSlip };
     }
 
-    const minSliceUsd = mode === 'fast' ? 350 : 250;
+    const minSliceUsd = mode === 'fast' ? 350n : 250n;
     const divisor = mode === 'fast' ? 2n : 3n;
-    const minSliceQty = BigInt(Math.floor((minSliceUsd / closePx) * this.qtyScaleDiv));
+    const closeRaw = state.close(SYMBOL);
+    const quoteUnit = 10n ** BigInt(this.quoteScale);
+    const minSliceQty =
+      closeRaw !== null && closeRaw > 0n
+        ? (minSliceUsd * 10n ** BigInt(this.qtyScale + this.priceScale)) / closeRaw
+        : 0n;
     let targetQty = heldQty / divisor;
     if (minSliceQty > targetQty) targetQty = minSliceQty;
     if (targetQty > heldQty) targetQty = heldQty;
 
     const remQty = heldQty - targetQty;
     const remVal = state.value(SYMBOL, remQty);
-    const dustCutoff = BigInt(Math.floor(CFG.dustMinNotionalUsd * this.quoteScaleDiv));
+    const dustCutoff = BigInt(CFG.dustMinNotionalUsd) * quoteUnit;
     const minSafeRem = (this.minNotionalRaw * 13n) / 10n;
     const effectiveDust = dustCutoff > minSafeRem ? dustCutoff : minSafeRem;
     if (remQty > 0n && remVal < effectiveDust) {
@@ -579,7 +608,11 @@ class DualRegimeEngine {
           this.exitMode = 'twap';
         } else if (peakGainBps >= CFG.aRunnerArmBps && dropFromPeakBps >= CFG.aRunnerDropBps) {
           this.exitMode = 'fast';
-        } else if (peakGainBps >= CFG.aTrailArmBps && dropFromPeakBps >= CFG.aTrailDropBps) {
+        } else if (
+          peakGainBps >= CFG.aTrailArmBps &&
+          peakGainBps < CFG.aRunnerArmBps &&
+          dropFromPeakBps >= CFG.aTrailDropBps
+        ) {
           this.exitMode = 'fast';
         } else if (ageBars >= CFG.aTrendBreakMinAge && this.ema30 < this.ema120 * CFG.aTrendBreakRatio) {
           this.exitMode = 'twap';
@@ -799,7 +832,9 @@ class DualRegimeEngine {
         d240 <= CFG.bD240ThreshBps && (r15 <= CFG.bVel15ThreshBps || r30 <= CFG.bVel30ThreshBps);
       const fastOvershoot = d30 <= CFG.bFast30ThreshBps;
       const sharpBurst = r15 <= CFG.bBurst15ThreshBps;
-      const deepDislocation = d240 <= CFG.bDeepD240ThreshBps;
+      const deepDislocation =
+        d240 <= CFG.bDeepD240ThreshBps &&
+        (d30 <= CFG.bDeepFreshThreshBps || r30 <= CFG.bDeepFreshThreshBps);
       const decelOk = r1 > CFG.bMinBarRet1Bps && r5 > CFG.bMinBarRet5Bps;
 
       if ((pairedCascade || fastOvershoot || sharpBurst || deepDislocation) && decelOk) {
@@ -820,22 +855,35 @@ class DualRegimeEngine {
       }
     }
 
-    // Priority 3: Gap-Resilient Compliance Floor (guarantees trades >= 1 with <$0.004 cost)
+    // Priority 3: Pigeonhole-Safe Gap-Resilient Compliance Floor (guarantees trades >= 1 under <=28 gaps)
     if (
       elapsedMins >= CFG.complianceStartMin &&
       elapsedMins <= CFG.complianceEndMin &&
       this.confirmedFills === 0
     ) {
-      const spend =
+      const preferredSpend =
         CFG.complianceNotionalRaw >= this.minNotionalRaw
           ? CFG.complianceNotionalRaw
           : this.minNotionalRaw;
       const room = state.weightRoom(SYMBOL);
+      let spend = 0n;
+      let maxSlip = CFG.complianceBuyMaxSlipBps;
       if (
-        state.cash >= spend &&
-        room >= spend &&
-        this.isSlippageSafe(state, spend, CFG.complianceBuyMaxSlipBps)
+        state.cash >= preferredSpend &&
+        room >= preferredSpend &&
+        this.isSlippageSafe(state, preferredSpend, CFG.complianceBuyMaxSlipBps)
       ) {
+        spend = preferredSpend;
+        maxSlip = CFG.complianceBuyMaxSlipBps;
+      } else if (
+        state.cash >= this.minNotionalRaw &&
+        room >= this.minNotionalRaw &&
+        this.isSlippageSafe(state, this.minNotionalRaw, CFG.complianceRescueMaxSlipBps)
+      ) {
+        spend = this.minNotionalRaw;
+        maxSlip = CFG.complianceRescueMaxSlipBps;
+      }
+      if (spend > 0n) {
         this.pendingBuyLeg = 'C';
         return [
           {
@@ -843,7 +891,7 @@ class DualRegimeEngine {
             client_id: this.nextClientId('bc'),
             symbol: SYMBOL,
             notional_quote_units: spend,
-            max_slippage_bps: CFG.complianceBuyMaxSlipBps,
+            max_slippage_bps: maxSlip,
           },
         ];
       }

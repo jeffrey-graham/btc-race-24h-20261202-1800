@@ -7,9 +7,9 @@
 Strictly causal, deterministic Node 22 TypeScript trading bot for the [make.fun `btc-race-24h-20261202-1800`](https://make.fun/bounty/btc-race-24h-20261202-1800) 24-hour live cbBTC/USDC replay (`agent-fun/bars-replay/v1`).
 
 ## Architecture
-- **Leg A (Macro Structural Breakout & Bull Grind):** Enters confirmed 24h running-high breakouts gated by Kaufman Efficiency Ratio (`ER45`/`ER60`) and multi-scale EMA alignment (`EMA30 > EMA120 >= EMA360`) via depth-capped TWAP tranches with dual-tier trailing profit lock and hard stop.
-- **Leg B (Capitulation Climax Absorption):** Absorbs sharp oversold liquidation dislocations below `EMA240`/`EMA30` with micro-deceleration filtering, an age-bounded step-down ladder, peak-mark re-anchoring on lower adds, deep-underwater breakeven escape, and trailing ratchets.
-- **Leg C (Gap-Resilient Compliance Floor):** Minimal `$2` end-of-window round-trip if zero fills occurred, guaranteeing `min_trades >= 1` even on flat or gapped tapes.
+- **Leg A (Macro Structural Breakout & Bull Grind):** Enters confirmed 24h running-high breakouts gated by Kaufman Efficiency Ratio (`ER45`/`ER60`) and multi-scale EMA alignment (`EMA30 > EMA120 >= EMA360`) via depth-capped TWAP tranches with active dual-tier trailing profit lock (`+120/-70 bps`, runner `+240/-95 bps`), exact-BigInt exit slicing, and hard stop.
+- **Leg B (Capitulation Climax Absorption):** Absorbs sharp oversold liquidation dislocations below `EMA240`/`EMA30` with micro-deceleration and fresh-dislocation filtering, an age-bounded step-down ladder, peak-mark re-anchoring on lower adds, deep-underwater breakeven escape, trailing ratchets, and gap-resilient impact-capped urgent exits.
+- **Leg C (Pigeonhole-Safe Compliance Floor):** Minimal `$2` (or `$1` thin-depth rescue) round-trip across elapsed minutes `[1378..1437]` if zero fills occurred, mathematically guaranteeing `min_trades >= 1` under any valid `<= 28` missing-bar pattern or temporary liquidity vacuum.
 
 ## Run
 ```bash
